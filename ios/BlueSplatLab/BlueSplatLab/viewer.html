@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Blue Splat viewer</title>
+<style>
+html,body{margin:0;height:100%;background:#03060f;overflow:hidden;touch-action:none;font:15px -apple-system,system-ui;color:#e8f0ff}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#hud{position:fixed;left:0;right:0;top:env(safe-area-inset-top);padding:10px 14px;display:flex;justify-content:space-between;align-items:center;pointer-events:none}
+#msg{background:#0b1730cc;padding:6px 10px;border-radius:10px}
+.btns{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom) + 18px);display:flex;gap:10px}
+button{pointer-events:auto;background:#12234acc;color:#fff;border:1px solid #3a6dff66;border-radius:14px;font-size:22px;width:58px;height:58px}
+#joy{position:fixed;left:22px;bottom:calc(env(safe-area-inset-bottom) + 22px);width:130px;height:130px;border-radius:50%;border:2px solid #7fb0ff55;background:#0b173055}
+#ov{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#rinfo{background:#0b1730cc;padding:6px 10px;border-radius:10px;font-size:13px;display:none}
+#knob{position:absolute;left:43px;top:43px;width:44px;height:44px;border-radius:50%;background:#9cc4ffaa}
+</style></head>
+<body>
+<canvas id="c"></canvas>
+<canvas id="ov"></canvas>
+<div id="hud"><div id="msg">Loading model…</div><div id="rinfo"></div></div>
+<div id="joy"><div id="knob"></div></div>
+<div class="btns"><button id="meas">📏</button><button id="prev">◀</button><button id="up">⤒</button><button id="next">▶</button></div>
+<script>
+'use strict';
+// Blue Splat on-device viewer: Brush PLY (3DGS, SH DC only) in the ARKit world (metres, +Y up).
+// Data: bsplat://app/model.ply and bsplat://app/poses.json (camera-to-world, row-major 4x4 per capture frame).
+const BASE = location.protocol === 'bsplat:' ? 'bsplat://app/' : './';
+const msg = t => document.getElementById('msg').textContent = t;
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl2', {antialias: false, alpha: false, premultipliedAlpha: true});
+if (!gl) msg('WebGL2 not available');
+
+function parsePly(buf) {
+  const u8 = new Uint8Array(buf);
+  const endTok = 'end_header\n';
+  let hEnd = -1;
+  for (let i = 0; i < Math.min(u8.length, 65536); i++) {
+    if (u8[i] === 101 && new TextDecoder().decode(u8.subarray(i, i + endTok.length)) === endTok) { hEnd = i + endTok.length; break; }
+  }
+  const head = new TextDecoder().decode(u8.subarray(0, hEnd)).split('\n');
+  let n = 0; const props = []; const size = {float: 4, uchar: 1, double: 8, int: 4, uint: 4};
+  for (const l of head) { const p = l.trim().split(/\s+/); if (p[0] === 'element' && p[1] === 'vertex') n = +p[2]; if (p[0] === 'property') props.push([p[1], p[2]]); }
+  const off = {}; let stride = 0; for (const [t, nm] of props) { off[nm] = stride; stride += size[t]; }
+  const dv = new DataView(buf, hEnd);
+  return {n, f: (i, k) => dv.getFloat32(i * stride + off[k], true)};
+}
+
+// Blue Splat compact model (.bsz v1, see worker/bsz.js): header 40 bytes + raw DEFLATE body.
+async function parseBsz(buf) {
+  const h = new DataView(buf, 0, 40);
+  if (new TextDecoder().decode(new Uint8Array(buf, 0, 4)) !== 'BSZ1') throw new Error('not a .bsz');
+  const n = h.getUint32(4, true), mn = [0, 1, 2].map(a => h.getFloat32(8 + a * 4, true)), mx = [0, 1, 2].map(a => h.getFloat32(20 + a * 4, true));
+  const smin = h.getFloat32(32, true), smax = h.getFloat32(36, true);
+  const body = new Uint8Array(await new Response(new Blob([new Uint8Array(buf, 40)]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+  const pos = new Uint16Array(body.buffer, 0, 3 * n), scl = body.subarray(6 * n, 9 * n), rot = new Int8Array(body.buffer, 9 * n, 4 * n), col = body.subarray(13 * n, 17 * n);
+  const SH0 = 0.28209479177387814;
+  const g = {
+    x: i => mn[0] + pos[3 * i] / 65535 * (mx[0] - mn[0]), y: i => mn[1] + pos[3 * i + 1] / 65535 * (mx[1] - mn[1]), z: i => mn[2] + pos[3 * i + 2] / 65535 * (mx[2] - mn[2]),
+    scale_0: i => smin + scl[3 * i] / 255 * (smax - smin), scale_1: i => smin + scl[3 * i + 1] / 255 * (smax - smin), scale_2: i => smin + scl[3 * i + 2] / 255 * (smax - smin),
+    rot_0: i => rot[4 * i] / 127, rot_1: i => rot[4 * i + 1] / 127, rot_2: i => rot[4 * i + 2] / 127, rot_3: i => rot[4 * i + 3] / 127,
+    f_dc_0: i => (col[4 * i] / 255 - 0.5) / SH0, f_dc_1: i => (col[4 * i + 1] / 255 - 0.5) / SH0, f_dc_2: i => (col[4 * i + 2] / 255 - 0.5) / SH0,
+    opacity: i => { const a = Math.min(0.9999, Math.max(1e-4, col[4 * i + 3] / 255)); return Math.log(a / (1 - a)); },
+  };
+  return {n, f: (i, k) => g[k](i)};
+}
+
+function pack(ply) {
+  const {n, f} = ply, SH0 = 0.28209479177387814;
+  const keep = [];
+  for (let i = 0; i < n; i++) if (1 / (1 + Math.exp(-f(i, 'opacity'))) > 0.02) keep.push(i);
+  const N = keep.length, W = 2048, H = Math.ceil(N / W);
+  const pos = new Float32Array(W * H * 4), covA = new Float32Array(W * H * 4), covB = new Float32Array(W * H * 4), col = new Uint8Array(W * H * 4);
+  const centers = new Float32Array(N * 3);
+  const clamp = v => Math.max(0, Math.min(255, Math.round(v * 255)));
+  for (let j = 0; j < N; j++) {
+    const i = keep[j];
+    const x = f(i, 'x'), y = f(i, 'y'), z = f(i, 'z');
+    pos.set([x, y, z, 1], 4 * j); centers.set([x, y, z], 3 * j);
+    const sx = Math.exp(f(i, 'scale_0')), sy = Math.exp(f(i, 'scale_1')), sz = Math.exp(f(i, 'scale_2'));
+    let qw = f(i, 'rot_0'), qx = f(i, 'rot_1'), qy = f(i, 'rot_2'), qz = f(i, 'rot_3');
+    const ql = Math.hypot(qw, qx, qy, qz) || 1; qw /= ql; qx /= ql; qy /= ql; qz /= ql;
+    const R = [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+               2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx),
+               2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)];
+    const M = [R[0] * sx, R[1] * sy, R[2] * sz, R[3] * sx, R[4] * sy, R[5] * sz, R[6] * sx, R[7] * sy, R[8] * sz];
+    const c11 = M[0] * M[0] + M[1] * M[1] + M[2] * M[2], c12 = M[0] * M[3] + M[1] * M[4] + M[2] * M[5], c13 = M[0] * M[6] + M[1] * M[7] + M[2] * M[8];
+    const c22 = M[3] * M[3] + M[4] * M[4] + M[5] * M[5], c23 = M[3] * M[6] + M[4] * M[7] + M[5] * M[8], c33 = M[6] * M[6] + M[7] * M[7] + M[8] * M[8];
+    covA.set([c11, c12, c13, c22], 4 * j); covB.set([c23, c33, 0, 0], 4 * j);
+    col.set([clamp(0.5 + SH0 * f(i, 'f_dc_0')), clamp(0.5 + SH0 * f(i, 'f_dc_1')), clamp(0.5 + SH0 * f(i, 'f_dc_2')),
+             clamp(1 / (1 + Math.exp(-f(i, 'opacity'))))], 4 * j);
+  }
+  return {N, W, H, pos, covA, covB, col, centers};
+}
+
+const VS = `#version 300 es
+precision highp float; precision highp int;
+uniform highp sampler2D uPos, uCovA, uCovB; uniform lowp sampler2D uCol;
+uniform mat4 uView, uProj; uniform vec2 uViewport, uFocal; uniform int uW;
+in vec2 aCorner; in uint aIndex;
+out vec4 vColor; out vec2 vC;
+void main(){
+  ivec2 t = ivec2(int(aIndex) % uW, int(aIndex) / uW);
+  vec3 p = texelFetch(uPos, t, 0).xyz;
+  vec4 cam = uView * vec4(p, 1.0);
+  if (cam.z > -0.05) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  vec4 clip = uProj * cam;
+  vec4 a = texelFetch(uCovA, t, 0), b = texelFetch(uCovB, t, 0);
+  mat3 S = mat3(a.x, a.y, a.z,  a.y, a.w, b.x,  a.z, b.x, b.y);
+  // t' = (x, y, -z) looks down +Z; screen pixels with +Y up: u = fx x/z', v = fy y/z'.
+  float z = -cam.z;
+  vec3 tp = vec3(cam.x, cam.y, z);
+  // GLSL is column-major: columns of J are d(u,v)/dx, d/dy, d/dz'.
+  mat3 J = mat3(uFocal.x / z, 0.0, 0.0,
+                0.0, uFocal.y / z, 0.0,
+                -uFocal.x * tp.x / (z * z), -uFocal.y * tp.y / (z * z), 0.0);
+  mat3 F = mat3(1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, -1.0);
+  mat3 M = J * F * mat3(uView);
+  mat3 C = M * S * transpose(M);
+  float c11 = C[0][0] + 0.3, c12 = C[1][0], c22 = C[1][1] + 0.3;
+  float mid = 0.5 * (c11 + c22), rad = length(vec2(0.5 * (c11 - c22), c12));
+  float l1 = mid + rad, l2 = max(mid - rad, 0.1);
+  vec2 v1 = abs(c12) > 1e-6 ? normalize(vec2(c12, l1 - c11)) : (c11 >= c22 ? vec2(1, 0) : vec2(0, 1));
+  vec2 v2 = vec2(v1.y, -v1.x);
+  vec2 major = min(sqrt(l1), 1024.0) * v1, minor = min(sqrt(l2), 1024.0) * v2;
+  vColor = texelFetch(uCol, t, 0);
+  // quad reaches where this splat's alpha falls to 1/255 (as Brush trains it, ~3σ), not a fixed 2σ
+  float ext = sqrt(max(2.0 * log(255.0 * max(vColor.a, 1.0 / 255.0)), 0.0));
+  vC = aCorner * min(ext, 3.33);
+  vec2 px = vC.x * major + vC.y * minor;
+  // pixel offset -> NDC is 2*px/viewport (half of that looked grey and glassy in KV Cabin).
+  vec2 ndc = clip.xy / clip.w + 2.0 * px / uViewport;
+  gl_Position = vec4(ndc, clip.z / clip.w, 1.0);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec4 vColor; in vec2 vC; out vec4 o;
+void main(){
+  float r2 = dot(vC, vC);
+  float a = vColor.a * exp(-0.5 * r2); if (a < 1.0 / 255.0) discard;   // same cutoff as Brush
+  o = vec4(vColor.rgb * a, a);
+}`;
+
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function tex(unit, ifmt, fmt, type, w, h, data) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, data); return t; }
+
+// camera state
+let P = [0, 0, 0], yaw = 0, pitch = 0, poses = [], pi = 0;
+function setFromPose(m) { // row-major c2w
+  P = [m[0][3], m[1][3], m[2][3]];
+  const fwd = [-m[0][2], -m[1][2], -m[2][2]];
+  yaw = Math.atan2(fwd[0], -fwd[2]); pitch = Math.asin(Math.max(-1, Math.min(1, fwd[1])));
+}
+function viewMatrix() {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const f = [sy * cp, sp, -cy * cp], r = [cy, 0, sy], u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+  const d = v => -(v[0] * P[0] + v[1] * P[1] + v[2] * P[2]);
+  return new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, d(r), d(u), -d(f), 1]);
+}
+
+// --- functional room overlay (room.json: RoomPlan or LiDAR extractor), drawn in 2D over the splats
+let ROOM = null, showRoom = true, WEAK = new Set();
+let FOV_LONG = 60 * Math.PI / 180, FOV_SHORT = 60 * Math.PI / 180;
+const ov = document.getElementById('ov'), octx = ov.getContext('2d');
+const KIND = {wall: '#4da3ff', door: '#ffb020', window: '#3ee0c8', opening: '#b38cff'};
+function drawRoom(view, t, a, W, H, dpr) {
+  if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
+  octx.clearRect(0, 0, W, H);
+  if (!ROOM || !showRoom) return;
+  const near = 0.08;
+  const toV = p => [view[0] * p[0] + view[4] * p[1] + view[8] * p[2] + view[12], view[1] * p[0] + view[5] * p[1] + view[9] * p[2] + view[13], view[2] * p[0] + view[6] * p[1] + view[10] * p[2] + view[14]];
+  const clip = (i, o) => { const s = (-near - i[2]) / (o[2] - i[2]); return [i[0] + s * (o[0] - i[0]), i[1] + s * (o[1] - i[1]), -near]; };
+  const scr = v => [(v[0] * t / a / -v[2] * 0.5 + 0.5) * W, (0.5 - v[1] * t / -v[2] * 0.5) * H];
+  const line = (p, q) => { let A = toV(p), B = toV(q); if (A[2] > -near && B[2] > -near) return;
+    if (A[2] > -near) A = clip(B, A); else if (B[2] > -near) B = clip(A, B);
+    const s1 = scr(A), s2 = scr(B); octx.moveTo(s1[0], s1[1]); octx.lineTo(s2[0], s2[1]); };
+  const label = (p, txt, col) => { const v = toV(p); if (v[2] > -0.3 || -v[2] > 9) return; const s = scr(v);
+    octx.font = `600 ${13 * dpr}px -apple-system,system-ui`; const tw = octx.measureText(txt).width;
+    octx.fillStyle = '#0b1730d0'; octx.fillRect(s[0] - tw / 2 - 5 * dpr, s[1] - 11 * dpr, tw + 10 * dpr, 18 * dpr);
+    octx.fillStyle = col; octx.textAlign = 'center'; octx.fillText(txt, s[0], s[1] + 3 * dpr); };
+  const H0 = ROOM.height || 2.4;
+  ROOM.walls.forEach((w, wi) => {
+    const weak = WEAK.has(wi);
+    const kind = w.kind || 'wall', y0 = w.bottom ?? ROOM.floorY, y1 = y0 + (w.height ?? H0);
+    const A0 = [w.a[0], y0, w.a[1]], B0 = [w.b[0], y0, w.b[1]], A1 = [w.a[0], y1, w.a[1]], B1 = [w.b[0], y1, w.b[1]];
+    octx.strokeStyle = weak ? '#ff8a1f' : (KIND[kind] || '#4da3ff'); octx.lineWidth = (weak ? 4 : kind === 'wall' ? 2.5 : 3) * dpr;
+    octx.beginPath(); line(A0, B0); line(A1, B1); line(A0, A1); line(B0, B1); octx.stroke();
+    if (kind === 'wall' && w.length >= 0.5) label([(w.a[0] + w.b[0]) / 2, y0 + Math.min(1.5, (y1 - y0) / 2), (w.a[1] + w.b[1]) / 2], `${w.length.toFixed(2)} m`, '#cfe4ff');
+    if (kind !== 'wall') label([(w.a[0] + w.b[0]) / 2, (y0 + y1) / 2, (w.a[1] + w.b[1]) / 2], `${kind} ${w.length.toFixed(2)} × ${(y1 - y0).toFixed(2)}`, KIND[kind]);
+    if (weak) label([(w.a[0] + w.b[0]) / 2, y0 + 0.4, (w.a[1] + w.b[1]) / 2], 'Recapture this wall', '#ff8a1f');
+  });
+  octx.strokeStyle = '#ffffff99'; octx.lineWidth = 1.5 * dpr;
+  for (const o of ROOM.objects || []) {
+    const f = o.footprint, y0 = o.bottom, y1 = o.bottom + o.height;
+    octx.beginPath();
+    for (let i = 0; i < 4; i++) { const p = f[i], q = f[(i + 1) % 4]; line([p[0], y0, p[1]], [q[0], y0, q[1]]); line([p[0], y1, p[1]], [q[0], y1, q[1]]); line([p[0], y0, p[1]], [p[0], y1, p[1]]); }
+    octx.stroke();
+    const cx = (f[0][0] + f[2][0]) / 2, cz = (f[0][1] + f[2][1]) / 2;
+    label([cx, y1 + 0.05, cz], o.category, '#ffffff');
+  }
+}
+
+async function main() {
+  // compact .bsz (quality model from the Mac) first, PLY (phone preview) otherwise
+  const [pr, br, rr, cr] = await Promise.all([fetch(BASE + 'poses.json'), fetch(BASE + 'model.bsz').catch(() => null), fetch(BASE + 'room.json').catch(() => null), fetch(BASE + 'camera.json').catch(() => null)]);
+  const CAM = cr && cr.ok ? await cr.json().catch(() => null) : null;
+  // the capture's own field of view (long and short image side) so a trained pixel lands on ~one screen pixel
+  if (CAM && CAM.fl_x && CAM.w && CAM.h) {
+    const longSide = Math.max(CAM.w, CAM.h), shortSide = Math.min(CAM.w, CAM.h), f = CAM.fl_x;
+    FOV_LONG = 2 * Math.atan(longSide / 2 / f); FOV_SHORT = 2 * Math.atan(shortSide / 2 / f);
+  }
+  const mr = br && br.ok ? br : await fetch(BASE + 'model.ply');
+  const isBsz = mr === br;
+  poses = pr.ok ? await pr.json() : [];
+  ROOM = rr && rr.ok ? await rr.json().catch(() => null) : null;
+  const qr = await fetch(BASE + 'quality.json').catch(() => null);
+  const Q = qr && qr.ok ? await qr.json().catch(() => null) : null;
+  if (Q && Q.verdict !== 'photo') for (const z of Q.weakZones || []) WEAK.add(z.wall);
+  if (ROOM) {
+    const ri = document.getElementById('rinfo'); ri.style.display = 'block';
+    const nw = ROOM.walls.filter(w => (w.kind || 'wall') === 'wall').length, nd = ROOM.walls.filter(w => w.kind === 'door').length, nwin = ROOM.walls.filter(w => w.kind === 'window').length;
+    ri.textContent = `${ROOM.source === 'roomplan' ? 'RoomPlan' : 'LiDAR'} · ${nw} walls${nd ? ' · ' + nd + ' doors' : ''}${nwin ? ' · ' + nwin + ' windows' : ''}` +
+      (ROOM.height ? ` · ceiling ${ROOM.height.toFixed(2)} m` : '') + ` · floor ${ROOM.floorArea.toFixed(1)} m²`;
+  }
+  msg('Reading splats…');
+  const buf = await mr.arrayBuffer();
+  const D = pack(isBsz ? await parseBsz(buf) : parsePly(buf));
+  if (poses.length) setFromPose(poses[0]);
+  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  tex(0, gl.RGBA32F, gl.RGBA, gl.FLOAT, D.W, D.H, D.pos);
+  tex(1, gl.RGBA32F, gl.RGBA, gl.FLOAT, D.W, D.H, D.covA);
+  tex(2, gl.RGBA32F, gl.RGBA, gl.FLOAT, D.W, D.H, D.covB);
+  tex(3, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, D.W, D.H, D.col);
+  ['uPos', 'uCovA', 'uCovB', 'uCol'].forEach((nm, k) => gl.uniform1i(gl.getUniformLocation(prog, nm), k));
+  gl.uniform1i(gl.getUniformLocation(prog, 'uW'), D.W);
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const qb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+  const aC = gl.getAttribLocation(prog, 'aCorner'); gl.enableVertexAttribArray(aC); gl.vertexAttribPointer(aC, 2, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferData(gl.ARRAY_BUFFER, D.N * 4, gl.DYNAMIC_DRAW);
+  const aI = gl.getAttribLocation(prog, 'aIndex'); gl.enableVertexAttribArray(aI); gl.vertexAttribIPointer(aI, 1, gl.UNSIGNED_INT, 0, 0); gl.vertexAttribDivisor(aI, 1);
+  const U = nm => gl.getUniformLocation(prog, nm);
+
+  // depth sort in a worker (16-bit counting sort, far to near)
+  const wsrc = `let C=null,N=0;onmessage=e=>{const d=e.data;if(d.centers){C=d.centers;N=C.length/3;return;}
+    const v=d.view,depth=new Float32Array(N);let mn=1e9,mx=-1e9;
+    for(let i=0;i<N;i++){const z=v[2]*C[3*i]+v[6]*C[3*i+1]+v[10]*C[3*i+2]+v[14];depth[i]=z;if(z<mn)mn=z;if(z>mx)mx=z;}
+    const B=65536,sc=(B-1)/((mx-mn)||1),cnt=new Uint32Array(B),key=new Uint16Array(N);
+    for(let i=0;i<N;i++){const k=((depth[i]-mn)*sc)|0;key[i]=k;cnt[k]++;}
+    for(let i=1;i<B;i++)cnt[i]+=cnt[i-1];
+    const out=new Uint32Array(N);for(let i=N-1;i>=0;i--)out[--cnt[key[i]]]=i;
+    postMessage(out,[out.buffer]);};`;
+  const worker = new Worker(URL.createObjectURL(new Blob([wsrc], {type: 'text/javascript'})));
+  worker.postMessage({centers: D.centers});
+  let sorting = false, sortedOnce = false, lastSortView = null;
+  worker.onmessage = e => { gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferSubData(gl.ARRAY_BUFFER, 0, e.data); sorting = false; sortedOnce = true; };
+  // camera z is more negative further away: ascending view-z = far first
+  const requestSort = v => { if (sorting) return; sorting = true; lastSortView = v; worker.postMessage({view: v}); };
+
+  gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  msg(`${D.N.toLocaleString()} splats · ${poses.length} capture points`);
+  setTimeout(() => msg(''), 2500);
+
+  // controls
+  const joy = document.getElementById('joy'), knob = document.getElementById('knob');
+  let jx = 0, jy = 0, jid = null, lid = null, lx = 0, ly = 0;
+  joy.addEventListener('pointerdown', e => { jid = e.pointerId; joy.setPointerCapture(jid); e.stopPropagation(); });
+  joy.addEventListener('pointermove', e => { if (e.pointerId !== jid) return; const r = joy.getBoundingClientRect();
+    let dx = (e.clientX - r.left - 65) / 50, dy = (e.clientY - r.top - 65) / 50; const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
+    jx = dx; jy = dy; knob.style.transform = `translate(${dx * 40}px,${dy * 40}px)`; });
+  const jend = e => { if (e.pointerId !== jid) return; jid = null; jx = jy = 0; knob.style.transform = ''; };
+  joy.addEventListener('pointerup', jend); joy.addEventListener('pointercancel', jend);
+  cv.addEventListener('pointerdown', e => { lid = e.pointerId; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(lid); });
+  cv.addEventListener('pointermove', e => { if (e.pointerId !== lid) return; yaw += (e.clientX - lx) * 0.005; pitch -= (e.clientY - ly) * 0.005;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch)); lx = e.clientX; ly = e.clientY; });
+  cv.addEventListener('pointerup', e => { if (e.pointerId === lid) lid = null; });
+  const jump = k => { if (!poses.length) return; pi = (pi + k + poses.length) % poses.length; setFromPose(poses[pi]); msg(`Capture point ${pi + 1} / ${poses.length}`); };
+  document.getElementById('prev').onclick = () => jump(-Math.max(1, Math.round(poses.length / 40)));
+  document.getElementById('next').onclick = () => jump(Math.max(1, Math.round(poses.length / 40)));
+  document.getElementById('up').onclick = () => { pitch = 0; };
+  document.getElementById('meas').onclick = () => { showRoom = !showRoom; document.getElementById('rinfo').style.display = showRoom && ROOM ? 'block' : 'none'; };
+
+  let last = performance.now(), frames = 0, fpsT = last;
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (jx || jy) { const sp = 1.2 * dt; P[0] += (Math.sin(yaw) * -jy + Math.cos(yaw) * jx) * sp; P[2] += (-Math.cos(yaw) * -jy + Math.sin(yaw) * jx) * sp; }
+    const dpr = Math.min(window.devicePixelRatio, 2), w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    gl.viewport(0, 0, w, h);
+    // portrait: the screen's height matches the capture's long side; landscape: its short side
+    const fovy = h >= w ? FOV_LONG : FOV_SHORT, fy = h / (2 * Math.tan(fovy / 2)), near = 0.05, far = 200, a = w / h, t = 1 / Math.tan(fovy / 2);
+    const proj = new Float32Array([t / a, 0, 0, 0, 0, t, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
+    const view = viewMatrix();
+    requestSort(view);
+    gl.uniformMatrix4fv(U('uView'), false, view); gl.uniformMatrix4fv(U('uProj'), false, proj);
+    gl.uniform2f(U('uViewport'), w, h); gl.uniform2f(U('uFocal'), fy, fy);
+    gl.clearColor(0.012, 0.024, 0.06, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    if (sortedOnce) gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, D.N);
+    drawRoom(view, t, a, w, h, dpr);
+    frames++; if (now - fpsT > 1000) { window.__fps = frames; frames = 0; fpsT = now; }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+main().catch(e => msg('Error: ' + e.message));
+</script></body></html>

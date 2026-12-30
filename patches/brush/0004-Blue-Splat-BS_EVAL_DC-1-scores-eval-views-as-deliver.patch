@@ -1,0 +1,42 @@
+From 0348adff83cd54419fd81c0476405e88970a7851 Mon Sep 17 00:00:00 2001
+From: Jorge Sanchez <276478252+bluestudiobrooks-gif@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:15:02 -0600
+Subject: [PATCH 4/4] Blue Splat: BS_EVAL_DC=1 scores eval views as delivered
+ (DC colour only)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/brush-process/src/train_stream.rs | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/brush-process/src/train_stream.rs b/crates/brush-process/src/train_stream.rs
+index 1b22cd1..c710fde 100644
+--- a/crates/brush-process/src/train_stream.rs
++++ b/crates/brush-process/src/train_stream.rs
+@@ -595,8 +595,22 @@ async fn run_eval(
+         {
+             cam = trainer.refined_camera(vi, &view.camera).await;
+         }
++        // Blue Splat: BS_EVAL_DC=1 scores the model as it is delivered (.bsz / viewer keep only the DC colour).
++        let eval_splats = if std::env::var("BS_EVAL_DC").is_ok_and(|v| v == "1") {
++            let mut sp = splats.clone();
++            let sh = sp.sh_coeffs.val();
++            let [n, c, _] = sh.dims();
++            if c > 1 {
++                let dc = sh.clone().slice(burn::tensor::s![.., 0..1, ..]);
++                let zeros = burn::tensor::Tensor::<3>::zeros([n, c - 1, 3], &sh.device());
++                sp.sh_coeffs = burn::module::Param::initialized(burn::module::ParamId::new(), burn::tensor::Tensor::cat(vec![dc, zeros], 1));
++            }
++            sp
++        } else {
++            splats.clone()
++        };
+         let sample = eval_stats(
+-            splats.clone(),
++            eval_splats,
+             &cam,
+             eval_img,
+             view.image.alpha_mode(),
+-- 
+2.54.0 (Apple Git-157)
+

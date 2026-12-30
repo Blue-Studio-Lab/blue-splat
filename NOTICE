@@ -1,0 +1,14 @@
+Blue Splat
+Copyright 2026 Blue Studio Lab and the Blue Splat contributors.
+
+This product includes software created by Blue Studio Lab
+(https://github.com/Blue-Studio-Lab/blue-splat).
+
+The files in patches/ are changes to other projects and keep their licenses:
+- patches/brush: Brush, by Arthur Brussee and contributors, Apache License 2.0
+  (https://github.com/ArthurBrussee/brush)
+- patches/cubecl: CubeCL, by Tracel AI and contributors, MIT or Apache License 2.0
+  (https://github.com/tracel-ai/cubecl)
+
+Blue Splat calls COLMAP (BSD license, https://colmap.github.io), which you install separately.
+None of these projects endorses Blue Splat.

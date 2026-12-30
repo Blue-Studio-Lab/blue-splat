@@ -1,0 +1,663 @@
+From 073ad502fdee29cb40ff82fe2bcf1d46145377e1 Mon Sep 17 00:00:00 2001
+From: Jorge Sanchez <276478252+bluestudiobrooks-gif@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:51:54 -0600
+Subject: [PATCH 3/4] Blue Splat: per-view pose refinement, LiDAR depth loss,
+ iOS memory knobs
+
+- --pose-lr / --pose-reg: per-view rigid correction table [4096,6] on the GPU,
+  applied to the means about the camera centre; sparse Adam (only the rendered
+  view moves). Eval renders training views from refined_camera().
+  Measured: 7000 steps train-view PSNR 26.79 -> 27.91 dB.
+- --depth-weight: Blue Splat depth/<stem>.f16 loaded next to images/, rendered
+  z-as-colour at LiDAR resolution, masked L1 (off by default; no PSNR gain yet).
+- SceneBatch carries depth and view_index.
+- brush-c: cache_mb and subsample_frames options for iOS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                                   |  22 ---
+ apps/brush-c/src/lib.rs                      |  10 ++
+ crates/brush-bench-test/src/benches.rs       |   2 +
+ crates/brush-bench-test/tests/integration.rs |   4 +
+ crates/brush-dataset/src/load_image.rs       |  39 ++++++
+ crates/brush-dataset/src/scene.rs            |  13 ++
+ crates/brush-dataset/src/scene_loader.rs     |   4 +
+ crates/brush-process/src/train_stream.rs     |  18 ++-
+ crates/brush-train/src/config.rs             |  13 ++
+ crates/brush-train/src/train.rs              | 134 ++++++++++++++++++-
+ 10 files changed, 232 insertions(+), 27 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 45db99d..1f57e03 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2706,7 +2706,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cubecl-core",
+  "cubecl-cpu",
+@@ -2726,7 +2725,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-common"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cfg_aliases",
+@@ -2750,7 +2748,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-core"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bitflags 2.13.2",
+  "bytemuck",
+@@ -2780,7 +2777,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-cpp"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cubecl-common",
+@@ -2802,7 +2798,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-cpu"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "crossbeam-utils",
+@@ -2824,7 +2819,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-cuda"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cubecl-common",
+@@ -2844,7 +2838,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-environment"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "async-channel",
+  "backtrace",
+@@ -2884,7 +2877,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-hip"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cubecl-common",
+@@ -2917,7 +2909,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-ir"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bumpalo",
+  "cubecl-common",
+@@ -2948,7 +2939,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-llvm"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cc",
+  "cubecl-core",
+@@ -2968,7 +2958,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-macros"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "darling 0.24.1",
+  "derive-new",
+@@ -2985,7 +2974,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-macros-internal"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "darling 0.24.1",
+  "inflections",
+@@ -2997,7 +2985,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-metal"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "block2 0.6.2",
+  "bytemuck",
+@@ -3021,7 +3008,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-monitoring"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cfg_aliases",
+  "cubecl-ir",
+@@ -3034,7 +3020,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-opt"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cubecl-common",
+  "cubecl-environment",
+@@ -3055,7 +3040,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-runtime"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cfg-if",
+@@ -3086,7 +3070,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-server"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cfg-if",
+@@ -3114,7 +3097,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-spirv"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bitflags 2.13.2",
+  "cubecl-common",
+@@ -3137,7 +3119,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-std"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cubecl-common",
+  "cubecl-core",
+@@ -3154,7 +3135,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-tile"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "cubecl-core",
+  "cubecl-ir",
+@@ -3168,7 +3148,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-wgpu"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "bytemuck",
+  "cfg-if",
+@@ -3200,7 +3179,6 @@ dependencies = [
+ [[package]]
+ name = "cubecl-zspace"
+ version = "0.12.0-pre.2"
+-source = "git+https://github.com/ArthurBrussee/cubecl?branch=brush%2Ffixes-68fff47#303a491e6901907e5310fb84fb67b42d287630fd"
+ dependencies = [
+  "serde",
+  "smallvec",
+diff --git a/apps/brush-c/src/lib.rs b/apps/brush-c/src/lib.rs
+index 2906d17..3ad2b64 100644
+--- a/apps/brush-c/src/lib.rs
++++ b/apps/brush-c/src/lib.rs
+@@ -52,6 +52,10 @@ pub struct TrainOptions {
+     pub max_splats: u32,
+     /// Blue Splat: evaluate every N steps (0 = never; evaluation spikes memory on the phone).
+     pub eval_every: u32,
++    /// Blue Splat: image cache budget in MB (0 = Brush default, 6 GiB on native: too much for a phone).
++    pub cache_mb: u32,
++    /// Blue Splat: use every Nth frame (0 or 1 = all).
++    pub subsample_frames: u32,
+ }
+ 
+ impl TrainOptions {
+@@ -75,6 +79,12 @@ impl TrainOptions {
+         process_args.process_config.export_every = self.export_every;
+         process_args.process_config.eval_save_to_disk = self.eval_every > 0;
+         process_args.process_config.eval_every = if self.eval_every > 0 { self.eval_every } else { u32::MAX };
++        if self.cache_mb > 0 {
++            process_args.load_config.max_scene_batch_cache_size = u64::from(self.cache_mb) << 20;
++        }
++        if self.subsample_frames > 1 {
++            process_args.load_config.subsample_frames = Some(self.subsample_frames);
++        }
+         if self.max_splats > 0 {
+             process_args.train_config.max_splats = self.max_splats;
+         }
+diff --git a/crates/brush-bench-test/src/benches.rs b/crates/brush-bench-test/src/benches.rs
+index eba695c..e6453d7 100644
+--- a/crates/brush-bench-test/src/benches.rs
++++ b/crates/brush-bench-test/src/benches.rs
+@@ -137,6 +137,8 @@ fn generate_training_batch(resolution: (u32, u32), camera_pos: Vec3) -> SceneBat
+         has_alpha: false,
+         alpha_mode: AlphaMode::Transparent,
+         camera,
++        depth: None,
++        view_index: 0,
+     }
+ }
+ 
+diff --git a/crates/brush-bench-test/tests/integration.rs b/crates/brush-bench-test/tests/integration.rs
+index 56ebcd1..4379ff7 100644
+--- a/crates/brush-bench-test/tests/integration.rs
++++ b/crates/brush-bench-test/tests/integration.rs
+@@ -127,6 +127,8 @@ fn generate_test_batch(resolution: (u32, u32)) -> SceneBatch {
+         has_alpha: false,
+         alpha_mode: AlphaMode::Transparent,
+         camera,
++        depth: None,
++        view_index: 0,
+     }
+ }
+ 
+@@ -253,6 +255,8 @@ async fn train_with_zero_visible_does_not_crash() {
+         has_alpha: false,
+         alpha_mode: AlphaMode::Transparent,
+         camera,
++        depth: None,
++        view_index: 0,
+     };
+ 
+     let config = TrainConfig::default();
+diff --git a/crates/brush-dataset/src/load_image.rs b/crates/brush-dataset/src/load_image.rs
+index 5d7a4fb..5ef5f94 100644
+--- a/crates/brush-dataset/src/load_image.rs
++++ b/crates/brush-dataset/src/load_image.rs
+@@ -182,6 +182,25 @@ impl LoadImage {
+     pub fn path(&self) -> &Path {
+         &self.path
+     }
++
++    /// Blue Splat: `<dataset>/depth/<stem>.f16` next to `<dataset>/images/<stem>.jpg`.
++    /// Raw little-endian Float16, row-major; size inferred from the image aspect.
++    pub async fn load_depth(&self, img_w: u32, img_h: u32) -> Option<crate::scene::DepthMap> {
++        let stem = self.path.file_stem()?.to_str()?.to_owned();
++        let p = self.path.parent()?.parent().unwrap_or(Path::new("")).join("depth").join(format!("{stem}.f16"));
++        let mut bytes = Vec::new();
++        self.vfs.reader_at_path(&p).await.ok()?.read_to_end(&mut bytes).await.ok()?;
++        let n = bytes.len() / 2;
++        if n == 0 { return None; }
++        let h = ((n as f64) * img_h as f64 / img_w as f64).sqrt().round() as u32;
++        let w = (n as u32) / h.max(1);
++        if (w * h) as usize != n { return None; }
++        let data: Vec<f32> = bytes
++            .chunks_exact(2)
++            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
++            .collect();
++        Some(crate::scene::DepthMap { w, h, data: std::sync::Arc::new(data) })
++    }
+ }
+ 
+ /// Decode `bytes`, hinting `jpeg-decoder`'s IDCT scaler to land at or just
+@@ -271,3 +290,23 @@ mod tests {
+         assert_eq!(alpha, (0..8).map(|i| 255 - i * 30).collect::<Vec<_>>());
+     }
+ }
++
++/// IEEE half -> f32 without an extra crate.
++fn f16_to_f32(h: u16) -> f32 {
++    let sign = ((h >> 15) as u32) << 31;
++    let exp = ((h >> 10) & 0x1f) as u32;
++    let frac = (h & 0x3ff) as u32;
++    let bits = match exp {
++        0 if frac == 0 => sign,
++        0 => {
++            // subnormal
++            let mut e = 127 - 15 + 1;
++            let mut f = frac;
++            while f & 0x400 == 0 { f <<= 1; e -= 1; }
++            sign | (e << 23) | ((f & 0x3ff) << 13)
++        }
++        0x1f => sign | 0x7f80_0000 | (frac << 13),
++        _ => sign | ((exp + 127 - 15) << 23) | (frac << 13),
++    };
++    f32::from_bits(bits)
++}
+diff --git a/crates/brush-dataset/src/scene.rs b/crates/brush-dataset/src/scene.rs
+index 60e994e..85662e0 100644
+--- a/crates/brush-dataset/src/scene.rs
++++ b/crates/brush-dataset/src/scene.rs
+@@ -135,6 +135,15 @@ fn pack_rgba(img: &image::RgbaImage, premultiply: bool) -> Vec<i32> {
+         .collect()
+ }
+ 
++/// Metric LiDAR depth for one view (Blue Splat captures: `depth/<stem>.f16`,
++/// row-major Float16 metres, same orientation as the image). `[h, w]`.
++#[derive(Clone, Debug)]
++pub struct DepthMap {
++    pub w: u32,
++    pub h: u32,
++    pub data: std::sync::Arc<Vec<f32>>,
++}
++
+ #[derive(Clone, Debug)]
+ pub struct SceneBatch {
+     /// `[H, W]` u32, each entry packs `[r g b a]` u8.
+@@ -144,6 +153,10 @@ pub struct SceneBatch {
+     pub has_alpha: bool,
+     pub alpha_mode: AlphaMode,
+     pub camera: Camera,
++    /// Optional LiDAR depth (Blue Splat depth supervision).
++    pub depth: Option<DepthMap>,
++    /// Index of the view in the training set (Blue Splat per-view pose refinement).
++    pub view_index: usize,
+ }
+ 
+ impl SceneBatch {
+diff --git a/crates/brush-dataset/src/scene_loader.rs b/crates/brush-dataset/src/scene_loader.rs
+index 29dab94..019efa3 100644
+--- a/crates/brush-dataset/src/scene_loader.rs
++++ b/crates/brush-dataset/src/scene_loader.rs
+@@ -148,11 +148,15 @@ async fn run_loader(
+                 .await
+                 .expect("Scene loader failed to load an image");
+             let (img_packed, has_alpha) = view_to_packed_data(raw, view.image.alpha_mode());
++            let (ih, iw) = (img_packed.shape()[0] as u32, img_packed.shape()[1] as u32);
++            let depth = view.image.load_depth(iw, ih).await;
+             let mut batch = SceneBatch {
+                 img_packed,
+                 has_alpha,
+                 alpha_mode: view.image.alpha_mode(),
+                 camera: view.camera,
++                depth,
++                view_index: index,
+             };
+ 
+             let mut cache = cache.lock().await;
+diff --git a/crates/brush-process/src/train_stream.rs b/crates/brush-process/src/train_stream.rs
+index 9475c33..1b22cd1 100644
+--- a/crates/brush-process/src/train_stream.rs
++++ b/crates/brush-process/src/train_stream.rs
+@@ -171,6 +171,13 @@ pub(crate) async fn train_stream(
+     );
+     // Per-train-view (world center, focal-px at native res) for the
+     // Mip-Splatting 3D filter (always on).
++    let train_index_by_path: std::collections::HashMap<PathBuf, usize> = dataset
++        .train
++        .views
++        .iter()
++        .enumerate()
++        .map(|(i, v)| (v.image.path().to_path_buf(), i))
++        .collect();
+     let mut view_cams: Vec<(glam::Vec3, f32)> = Vec::with_capacity(dataset.train.views.len());
+     for view in dataset.train.views.iter() {
+         let (w, h) = view.image.dimensions().await.unwrap_or((1, 1));
+@@ -375,6 +382,7 @@ pub(crate) async fn train_stream(
+                 eval_scene,
+                 save_path,
+                 train_stream_config.rerun_config.rerun_max_img_size,
++                Some((&trainer, &train_index_by_path)),
+             )
+             .await
+             .with_context(|| format!("Failed evaluation at iteration {iter}"));
+@@ -565,6 +573,7 @@ async fn run_eval(
+     eval_scene: &Scene,
+     save_path: Option<PathBuf>,
+     rerun_max_img_size: u32,
++    refine: Option<(&brush_train::train::SplatTrainer, &std::collections::HashMap<PathBuf, usize>)>,
+ ) -> Result<(), anyhow::Error> {
+     if eval_scene.views.is_empty() {
+         return Ok(());
+@@ -579,9 +588,16 @@ async fn run_eval(
+         brush_async::yield_now().await;
+ 
+         let eval_img = view.image.load().await?;
++        // Blue Splat: an eval view that is also a training view is rendered from its refined pose.
++        let mut cam = view.camera;
++        if let Some((trainer, index)) = refine
++            && let Some(&vi) = index.get(view.image.path())
++        {
++            cam = trainer.refined_camera(vi, &view.camera).await;
++        }
+         let sample = eval_stats(
+             splats.clone(),
+-            &view.camera,
++            &cam,
+             eval_img,
+             view.image.alpha_mode(),
+             device,
+diff --git a/crates/brush-train/src/config.rs b/crates/brush-train/src/config.rs
+index 9c1155a..da85c17 100644
+--- a/crates/brush-train/src/config.rs
++++ b/crates/brush-train/src/config.rs
+@@ -81,6 +81,19 @@ pub struct TrainConfig {
+     #[arg(long, help_heading = "Refine options", default_value = "0.5")]
+     pub split_at_screen_size: f32,
+ 
++    /// Blue Splat: learning rate of per-view pose corrections (radians / metres). 0 = off.
++    #[arg(long, help_heading = "Training options", default_value = "0.0")]
++    pub pose_lr: f32,
++
++    /// Blue Splat: L2 pull of pose corrections back to the captured pose.
++    #[arg(long, help_heading = "Training options", default_value = "0.01")]
++    pub pose_reg: f32,
++
++    /// Blue Splat: weight of the LiDAR depth L1 loss (metres). 0 = off.
++    /// Needs `depth/<stem>.f16` next to `images/<stem>.jpg`.
++    #[arg(long, help_heading = "Training options", default_value = "0.0")]
++    pub depth_weight: f32,
++
+     /// Weight of SSIM loss (compared to l1 loss)
+     #[clap(long, help_heading = "Training options", default_value = "0.2")]
+     pub ssim_weight: f32,
+diff --git a/crates/brush-train/src/train.rs b/crates/brush-train/src/train.rs
+index b46d080..407ec44 100644
+--- a/crates/brush-train/src/train.rs
++++ b/crates/brush-train/src/train.rs
+@@ -9,13 +9,13 @@ use crate::{
+     splat_init::bounds_from_pos,
+     stats::RefineRecord,
+ };
+-use brush_dataset::scene::SceneBatch;
++use brush_dataset::scene::{DepthMap, SceneBatch};
+ use brush_loss::{ImageLossConfig, image_loss};
+ use brush_render::bwd::render_splats;
+ use brush_render::gaussian_splats::Splats;
+ use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
+ use burn::{
+-    module::Param,
++    module::{Param, ParamId},
+     tensor::{
+         Bool, Device, Distribution, Gradients, IndexingUpdateOp::Assign, Int, Tensor, TensorData,
+         activation::sigmoid, s,
+@@ -79,6 +79,8 @@ pub struct SplatTrainer {
+     refine_record: Option<RefineRecord>,
+     optim: Option<SplatOptim>,
+     ssim_enabled: bool,
++    /// Blue Splat: per-view pose corrections [POSE_CAP, 6] = (rotation vector, translation) + Adam moments.
++    pose: Option<PoseState>,
+     bounds: BoundingBox,
+     step_count: u32,
+     max_sh_degree: u32,
+@@ -190,6 +192,7 @@ impl SplatTrainer {
+             optim: None,
+             refine_record: None,
+             ssim_enabled,
++            pose: None,
+             bounds,
+             step_count: 0,
+             max_sh_degree: 0,
+@@ -201,6 +204,22 @@ impl SplatTrainer {
+     }
+ 
+     /// Percentile bounding box of the splats, refreshed on each refine.
++    /// Blue Splat: the camera of training view `view_index` with its learned pose correction,
++    /// for evaluation and export. Splats moved by x' = R(x - c) + c + t look the same from the
++    /// original camera as the original splats from rotation R^T * Rc at centre c - R^T t.
++    pub async fn refined_camera(&self, view_index: usize, cam: &brush_render::camera::Camera) -> brush_render::camera::Camera {
++        let Some(st) = self.pose.as_ref() else { return *cam };
++        if view_index >= POSE_CAP { return *cam; }
++        let Ok(data) = st.delta.clone().slice(s![view_index..view_index + 1, ..]).into_data_async().await else { return *cam };
++        let Ok(d) = data.to_vec::<f32>() else { return *cam };
++        let r = glam::Quat::from_scaled_axis(glam::Vec3::new(d[0], d[1], d[2]));
++        let rt = r.conjugate();
++        let mut out = *cam;
++        out.rotation = (rt * cam.rotation).normalize();
++        out.position = cam.position - rt * glam::Vec3::new(d[3], d[4], d[5]);
++        out
++    }
++
+     pub fn bounds(&self) -> BoundingBox {
+         self.bounds
+     }
+@@ -221,6 +240,8 @@ impl SplatTrainer {
+         self.step_count += 1;
+ 
+         let [img_h, img_w] = batch.img_size();
++        let batch_view = batch.view_index;
++        let depth_map = batch.depth.clone();
+         let camera = batch.camera;
+ 
+         let device = splats.device();
+@@ -267,7 +288,36 @@ impl SplatTrainer {
+         ) = {
+             // The splats already carry their 3D-filter floor (set at refine);
+             // the render path folds it in. Optimizer/refine work on raw params.
+-            let render_input = splats.clone();
++            // Blue Splat pose refinement: moving the camera by a small rigid delta equals moving
++            // every splat by its inverse about the camera centre; done on the means so the
++            // rasterizer's mean gradients reach the delta (covariance rotation ignored: deltas < 1°).
++            let pose_on = self.config.pose_lr > 0.0 && batch_view < POSE_CAP;
++            let pose_leaf: Option<Tensor<2>> = pose_on.then(|| {
++                let st = self.pose.get_or_insert_with(|| PoseState::new(&device.clone().inner()));
++                Tensor::from_inner(st.delta.clone()).require_grad()
++            });
++            let mut render_input = splats.clone();
++            let mut pose_reg_term: Option<Tensor<1>> = None;
++            if let Some(leaf) = pose_leaf.clone() {
++                let row = leaf.slice(s![batch_view..batch_view + 1, ..]);
++                // pull only this view's correction toward the captured pose
++                pose_reg_term = Some(row.clone().powi_scalar(2.0).sum() * self.config.pose_reg);
++                let t = splats.transforms.val();
++                let means = t.clone().slice(s![.., 0..3]);
++                let c = camera.position;
++                let rel = means.clone() - Tensor::<1>::from_floats([c.x, c.y, c.z], &device).reshape([1, 3]);
++                let (rx, ry, rz) = (rel.clone().slice(s![.., 0..1]), rel.clone().slice(s![.., 1..2]), rel.slice(s![.., 2..3]));
++                let (wx, wy, wz) = (row.clone().slice(s![.., 0..1]), row.clone().slice(s![.., 1..2]), row.clone().slice(s![.., 2..3]));
++                let cross = Tensor::cat(vec![
++                    wy.clone() * rz.clone() - wz.clone() * ry.clone(),
++                    wz * rx.clone() - wx.clone() * rz,
++                    wx * ry - wy * rx,
++                ], 1);
++                let moved = means + cross + row.slice(s![.., 3..6]);
++                let out = Tensor::cat(vec![moved, t.slice(s![.., 3..10])], 1);
++                render_input.transforms = Param::initialized(ParamId::new(), out);
++            }
++            let depth_input = render_input.clone();
+             let diff_out = render_splats(render_input, &camera, img_size, background)
+                 .instrument(trace_span!("Forward"))
+                 .await;
+@@ -309,7 +359,6 @@ impl SplatTrainer {
+             // The kernel takes the RGBA image as rendered.
+             // `loss` is only reassigned by the LPIPS path below, which is
+             // compiled out on wasm — so `mut` is unused there.
+-            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+             let mut loss = image_loss(pred_image.clone(), gt_packed.clone(), cfg);
+ 
+             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
+@@ -325,10 +374,26 @@ impl SplatTrainer {
+                     ) * self.config.lpips_loss_weight;
+             }
+ 
++            if self.config.depth_weight > 0.0
++                && let Some(dm) = depth_map.as_ref()
++            {
++                let dl = depth_loss(&depth_input, &camera, dm, &device).await;
++                loss = loss + dl * self.config.depth_weight;
++            }
++
+             // Strip the autodiff graph off the loss so consumers can read the
+             // scalar later without keeping the backward pass alive.
+             let loss_inner = loss.clone().inner();
++            if let Some(reg) = pose_reg_term {
++                // keep corrections small: they fix ARKit drift, they must not absorb the scene
++                loss = loss + reg;
++            }
+             let mut grads = splats.bwd_validate(loss).await;
++            if let (Some(leaf), Some(st)) = (pose_leaf, self.pose.as_mut())
++                && let Some(g) = leaf.grad_remove(&mut grads)
++            {
++                st.step(g.without_autodiff(), self.config.pose_lr);
++            }
+ 
+             let refine_weight = refine_weight_holder
+                 .grad_remove(&mut grads)
+@@ -881,3 +946,64 @@ fn sample_background_color<R: rand::Rng + ?Sized>(
+     );
+     (base + noise).clamp(glam::Vec3::ZERO, glam::Vec3::ONE)
+ }
++
++
++/// Blue Splat depth supervision: render each splat's camera-space depth as its
++/// colour (degree-0 SH whose DC encodes z) at the LiDAR resolution, then L1
++/// against the metric depth where LiDAR is valid and the render is opaque.
++/// Gradients reach means through z and positions/opacities/scales through the rasterizer.
++async fn depth_loss(splats: &Splats, camera: &brush_render::camera::Camera, dm: &DepthMap, device: &Device) -> Tensor<1> {
++    const SH_C0: f32 = 0.282_094_8;
++    let w2l = camera.world_to_local();
++    let m = w2l.matrix3;
++    let row = Tensor::<1>::from_floats([m.x_axis.z, m.y_axis.z, m.z_axis.z], device).reshape([3, 1]);
++    let means = splats.transforms.val().slice(s![.., 0..3]);
++    let z: Tensor<2> = means.matmul(row) + w2l.translation.z;
++    let dc: Tensor<2> = (z - 0.5) / SH_C0;
++    let coeffs: Tensor<3> = dc.unsqueeze_dim::<3>(2).repeat_dim(2, 3);
++    let mut ds = splats.clone();
++    ds.sh_coeffs = Param::initialized(ParamId::new(), coeffs);
++    let out = render_splats(ds, camera, glam::uvec2(dm.w, dm.h), glam::Vec3::ZERO).await;
++    let (h, w) = (dm.h as usize, dm.w as usize);
++    let img = out.img;
++    let d: Tensor<2> = img.clone().slice(s![.., .., 0..1]).reshape([h, w]);
++    let a: Tensor<2> = img.slice(s![.., .., 3..4]).reshape([h, w]);
++    let gt = Tensor::<1>::from_floats(dm.data.as_slice(), device).reshape([h, w]);
++    let valid_gt = gt.clone().greater_elem(0.15).float() * gt.clone().lower_elem(5.0).float();
++    let valid_a = a.clone().detach().greater_elem(0.5).float();
++    let mask = valid_gt * valid_a;
++    let pred = d / (a + 1e-3);
++    let err = (pred - gt).abs() * mask.clone();
++    err.sum() / (mask.sum() + 1.0)
++}
++
++
++/// Blue Splat: most views a dataset can refine (rows of the pose table).
++const POSE_CAP: usize = 4096;
++
++/// Per-view pose corrections and their Adam moments, all on the GPU (no host sync per step).
++struct PoseState { delta: Tensor<2>, m: Tensor<2>, v: Tensor<2>, m_last: Tensor<2>, t: i32 }
++
++/// 1 where any element of the row's gradient is non-zero, else 0; `[CAP, 1]`.
++fn g_abs_nonzero(g: &Tensor<2>) -> Tensor<2> {
++    g.clone().abs().sum_dim(1).greater_elem(0.0).float()
++}
++
++impl PoseState {
++    fn new(device: &Device) -> Self {
++        let z = || Tensor::<2>::zeros([POSE_CAP, 6], device);
++        Self { delta: z(), m: z(), v: z(), m_last: z(), t: 0 }
++    }
++    fn step(&mut self, g: Tensor<2>, lr: f32) {
++        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
++        self.m_last = g.clone();
++        self.t += 1;
++        self.m = self.m.clone() * b1 + g.clone() * (1.0 - b1);
++        self.v = self.v.clone() * b2 + g.powi_scalar(2.0) * (1.0 - b2);
++        let mh = self.m.clone() / (1.0 - b1.powi(self.t));
++        let vh = self.v.clone() / (1.0 - b2.powi(self.t));
++        // sparse: only rows with a gradient this step (the view just rendered) move
++        let touched = g_abs_nonzero(&self.m_last);
++        self.delta = self.delta.clone() - mh / (vh.sqrt() + eps) * touched * lr;
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,28 @@
+From 0e73900f0453817f191389e4512ebcc1220d6557 Mon Sep 17 00:00:00 2001
+From: Jorge Sanchez <276478252+bluestudiobrooks-gif@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 10:51:54 -0600
+Subject: [PATCH] Blue Splat: Metal backend on iOS (target_vendor = "apple"
+ instead of target_os = "macos")
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/cubecl-wgpu/src/graphics.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/cubecl-wgpu/src/graphics.rs b/crates/cubecl-wgpu/src/graphics.rs
+index 718591f6..10df5d71 100644
+--- a/crates/cubecl-wgpu/src/graphics.rs
++++ b/crates/cubecl-wgpu/src/graphics.rs
+@@ -122,7 +122,8 @@ impl AutoGraphicsApi {
+         cfg_if::cfg_if! {
+             if #[cfg(target_family = "wasm")] {
+                 alloc::vec![Backend::BrowserWebGpu]
+-            } else if #[cfg(target_os = "macos")] {
++            } else if #[cfg(target_vendor = "apple")] {
++                // Blue Splat: iOS/iPadOS have Metal too (was macOS only).
+                 alloc::vec![Backend::Metal]
+             } else {
+                 alloc::vec![Backend::Vulkan, Backend::Dx12, Backend::Gl]
+-- 
+2.54.0 (Apple Git-157)
+
